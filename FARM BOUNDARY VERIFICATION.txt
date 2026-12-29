@@ -1,0 +1,33 @@
+
+/********************************************************
+ AGE 418 PRACTICAL ASSIGNMENT 2
+ FARM BOUNDARY VERIFICATION
+ Study Area: Mlimba District Council
+********************************************************/
+
+// Import the uploaded farm boundaries
+var farms = ee.FeatureCollection(
+  'projects/age418-frank/assets/AGE418_Mlimba_Six_Farms'
+);
+
+// Display the farm boundaries
+Map.centerObject(farms, 11);
+
+Map.addLayer(
+  farms.style({
+    color: 'red',
+    fillColor: '00000000',
+    width: 2
+  }),
+  {},
+  'Six Farm Boundaries'
+);
+
+// Verify the number of farms
+print('Total number of farms:', farms.size());
+
+// Display farm attributes
+print('Farm information:', farms);
+
+// Display the first farm properties
+print('First farm:', farms.first());

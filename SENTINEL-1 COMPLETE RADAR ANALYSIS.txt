@@ -1,0 +1,500 @@
+
+/***************************************************************
+ AGE 418 PRACTICAL ASSIGNMENT 2
+ SENTINEL-1 COMPLETE RADAR ANALYSIS
+ Study area: Six farms, Mlimba District, Tanzania
+ Analysis period: 2021-2025
+
+ Outputs:
+ 1. Sentinel-1 image availability
+ 2. Dominant ASCENDING relative orbit
+ 3. Monthly VV and VH composites
+ 4. Linear VV/VH and VH/VV ratios
+ 5. Dual-polarization RVI
+ 6. Farm-level monthly statistics
+ 7. Time-series charts
+ 8. CSV and GeoTIFF exports
+***************************************************************/
+
+
+//=============================================================
+// 1. STUDY AREA
+//=============================================================
+
+var farms = ee.FeatureCollection(
+  'projects/age418-frank/assets/AGE418_Mlimba_Six_Farms'
+);
+
+var roi = farms.geometry();
+
+// Preserve farm names and provide a fallback identifier.
+farms = farms.map(function(f) {
+  var farmName = ee.Algorithms.If(
+    f.get('Name'),
+    f.get('Name'),
+    f.get('system:index')
+  );
+
+  return f.set('farm_name', farmName);
+});
+
+Map.centerObject(farms, 11);
+
+Map.addLayer(
+  farms.style({
+    color: 'red',
+    fillColor: '00000000',
+    width: 2
+  }),
+  {},
+  'Six Selected Farms'
+);
+
+print('Number of farms:', farms.size());
+print('Farm inventory:', farms);
+
+
+//=============================================================
+// 2. SENTINEL-1 DATA
+//=============================================================
+
+var startDate = ee.Date('2021-01-01');
+var endDate = ee.Date('2026-01-01');
+
+var s1 = ee.ImageCollection('COPERNICUS/S1_GRD')
+  .filterBounds(roi)
+  .filterDate(startDate, endDate)
+  .filter(ee.Filter.eq('instrumentMode', 'IW'))
+  .filter(ee.Filter.eq('resolution_meters', 10))
+  .filter(ee.Filter.listContains(
+    'transmitterReceiverPolarisation', 'VV'
+  ))
+  .filter(ee.Filter.listContains(
+    'transmitterReceiverPolarisation', 'VH'
+  ));
+
+var ascending = s1.filter(
+  ee.Filter.eq('orbitProperties_pass', 'ASCENDING')
+);
+
+var descending = s1.filter(
+  ee.Filter.eq('orbitProperties_pass', 'DESCENDING')
+);
+
+print('Total Sentinel-1 images:', s1.size());
+print('Ascending images:', ascending.size());
+print('Descending images:', descending.size());
+
+
+//=============================================================
+// 3. SELECT DOMINANT ASCENDING RELATIVE ORBIT
+//=============================================================
+
+var orbitHistogram = ee.Dictionary(
+  ascending.aggregate_histogram(
+    'relativeOrbitNumber_start'
+  )
+);
+
+var orbitKeys = orbitHistogram.keys();
+
+var orbitFeatures = ee.FeatureCollection(
+  orbitKeys.map(function(key) {
+    key = ee.String(key);
+
+    return ee.Feature(null, {
+      relative_orbit: ee.Number.parse(key),
+      image_count: ee.Number(orbitHistogram.get(key))
+    });
+  })
+);
+
+orbitFeatures = orbitFeatures.sort('image_count', false);
+
+print('Ascending relative orbit distribution:', orbitFeatures);
+
+var selectedOrbit = ee.Number(
+  orbitFeatures.first().get('relative_orbit')
+);
+
+var selectedS1 = ascending.filter(
+  ee.Filter.eq(
+    'relativeOrbitNumber_start',
+    selectedOrbit
+  )
+);
+
+print('Selected relative orbit:', selectedOrbit);
+print('Selected orbit image count:', selectedS1.size());
+
+
+//=============================================================
+// 4. RADAR INDEX FUNCTION
+//=============================================================
+
+// Input VV and VH are in decibels.
+// Ratios and RVI are calculated using linear backscatter.
+
+function radarIndices(image) {
+
+  var vvDB = image.select('VV').rename('VV_dB');
+  var vhDB = image.select('VH').rename('VH_dB');
+
+  var vvLinear = ee.Image(10)
+    .pow(vvDB.divide(10))
+    .rename('VV_linear');
+
+  var vhLinear = ee.Image(10)
+    .pow(vhDB.divide(10))
+    .rename('VH_linear');
+
+  var vvVhRatio = vvLinear
+    .divide(vhLinear)
+    .rename('VV_VH_ratio');
+
+  var vhVvRatio = vhLinear
+    .divide(vvLinear)
+    .rename('VH_VV_ratio');
+
+  var rvi = vhLinear.multiply(4)
+    .divide(vvLinear.add(vhLinear))
+    .rename('RVI');
+
+  return ee.Image.cat([
+    vvDB,
+    vhDB,
+    vvLinear,
+    vhLinear,
+    vvVhRatio,
+    vhVvRatio,
+    rvi
+  ]).copyProperties(image, image.propertyNames());
+}
+
+
+//=============================================================
+// 5. MONTHLY COMPOSITES: 60 MONTHS
+//=============================================================
+
+var months = ee.List.sequence(0, 59);
+
+var monthlyImageList = months.map(function(n) {
+
+  var monthStart = startDate.advance(n, 'month');
+  var monthEnd = monthStart.advance(1, 'month');
+
+  var monthCollection = selectedS1.filterDate(
+    monthStart,
+    monthEnd
+  );
+
+  var count = monthCollection.size();
+
+  // Empty image for months with no observations.
+  var emptyImage = ee.Image.constant([-999, -999])
+    .rename(['VV', 'VH'])
+    .updateMask(ee.Image.constant(0));
+
+  var monthlyComposite = ee.Image(
+    ee.Algorithms.If(
+      count.gt(0),
+      monthCollection.select(['VV', 'VH']).median(),
+      emptyImage
+    )
+  );
+
+  var output = radarIndices(monthlyComposite);
+
+  return output.set({
+    'system:time_start': monthStart.millis(),
+    'Date': monthStart.format('YYYY-MM'),
+    'Year': monthStart.get('year'),
+    'Month': monthStart.get('month'),
+    'Scene_Count': count,
+    'Relative_Orbit': selectedOrbit,
+    'Orbit_Pass': 'ASCENDING'
+  });
+
+});
+
+var monthlyS1 = ee.ImageCollection.fromImages(
+  monthlyImageList
+);
+
+print('Monthly composites:', monthlyS1);
+print('Number of months:', monthlyS1.size());
+
+
+//=============================================================
+// 6. FIVE-YEAR MEDIAN COMPOSITE
+//=============================================================
+
+var radarMedian = selectedS1
+  .select(['VV', 'VH'])
+  .median()
+  .clip(roi);
+
+Map.addLayer(
+  radarMedian.select('VV'),
+  {min: -25, max: 0},
+  'Sentinel-1 VV Median'
+);
+
+Map.addLayer(
+  radarMedian.select('VH'),
+  {min: -30, max: -5},
+  'Sentinel-1 VH Median'
+);
+
+
+//=============================================================
+// 7. MONTHLY FARM-LEVEL EXTRACTION
+//=============================================================
+
+var radarBands = [
+  'VV_dB',
+  'VH_dB',
+  'VV_linear',
+  'VH_linear',
+  'VV_VH_ratio',
+  'VH_VV_ratio',
+  'RVI'
+];
+
+var combinedReducer = ee.Reducer.mean().combine({
+  reducer2: ee.Reducer.count(),
+  sharedInputs: true
+});
+
+var imageList = monthlyS1.toList(60);
+
+var monthlyFeatureCollections = months.map(function(n) {
+
+  var image = ee.Image(imageList.get(n));
+
+  var farmStats = image.select(radarBands).reduceRegions({
+    collection: farms,
+    reducer: combinedReducer,
+    scale: 10,
+    tileScale: 4
+  });
+
+  var month = ee.Number(image.get('Month'));
+
+  var period = ee.String(
+    ee.Algorithms.If(
+      month.lte(5),
+      'January-May',
+      ee.Algorithms.If(
+        month.lte(10),
+        'June-October',
+        'November-December'
+      )
+    )
+  );
+
+  return farmStats.map(function(f) {
+
+    return f.set({
+      'Date': image.get('Date'),
+      'Year': image.get('Year'),
+      'Month': month,
+      'Rainfall_Period': period,
+      'Scene_Count': image.get('Scene_Count'),
+      'Orbit_Pass': 'ASCENDING',
+      'Relative_Orbit': selectedOrbit
+    });
+
+  });
+
+});
+
+var farmMonthly = ee.FeatureCollection(
+  monthlyFeatureCollections
+).flatten();
+
+print('Farm monthly results:', farmMonthly);
+print('Expected farm-month records:', 360);
+print('Actual farm-month records:', farmMonthly.size());
+print('Example result:', farmMonthly.first());
+
+
+//=============================================================
+// 8. MONTHLY SCENE COUNT TABLE
+//=============================================================
+
+var sceneCounts = ee.FeatureCollection(
+  months.map(function(n) {
+
+    var image = ee.Image(imageList.get(n));
+
+    return ee.Feature(null, {
+      'Date': image.get('Date'),
+      'Year': image.get('Year'),
+      'Month': image.get('Month'),
+      'Scene_Count': image.get('Scene_Count'),
+      'Orbit_Pass': 'ASCENDING',
+      'Relative_Orbit': selectedOrbit
+    });
+
+  })
+);
+
+print('Monthly scene counts:', sceneCounts);
+
+
+//=============================================================
+// 9. CHART: VV BACKSCATTER
+//=============================================================
+
+var validVV = farmMonthly.filter(
+  ee.Filter.notNull(['VV_dB_mean'])
+);
+
+var vvChart = ui.Chart.feature.groups({
+  features: validVV,
+  xProperty: 'Date',
+  yProperty: 'VV_dB_mean',
+  seriesProperty: 'farm_name'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Monthly Sentinel-1 VV Backscatter (2021-2025)',
+  hAxis: {title: 'Month', slantedText: true},
+  vAxis: {title: 'VV Backscatter (dB)'},
+  lineWidth: 2,
+  pointSize: 2
+});
+
+print(vvChart);
+
+
+//=============================================================
+// 10. CHART: VH BACKSCATTER
+//=============================================================
+
+var validVH = farmMonthly.filter(
+  ee.Filter.notNull(['VH_dB_mean'])
+);
+
+var vhChart = ui.Chart.feature.groups({
+  features: validVH,
+  xProperty: 'Date',
+  yProperty: 'VH_dB_mean',
+  seriesProperty: 'farm_name'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Monthly Sentinel-1 VH Backscatter (2021-2025)',
+  hAxis: {title: 'Month', slantedText: true},
+  vAxis: {title: 'VH Backscatter (dB)'},
+  lineWidth: 2,
+  pointSize: 2
+});
+
+print(vhChart);
+
+
+//=============================================================
+// 11. CHART: VV/VH RATIO
+//=============================================================
+
+var validRatio = farmMonthly.filter(
+  ee.Filter.notNull(['VV_VH_ratio_mean'])
+);
+
+var ratioChart = ui.Chart.feature.groups({
+  features: validRatio,
+  xProperty: 'Date',
+  yProperty: 'VV_VH_ratio_mean',
+  seriesProperty: 'farm_name'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Monthly VV/VH Ratio (Linear)',
+  hAxis: {title: 'Month', slantedText: true},
+  vAxis: {title: 'VV/VH Ratio'},
+  lineWidth: 2,
+  pointSize: 2
+});
+
+print(ratioChart);
+
+
+//=============================================================
+// 12. CHART: RADAR VEGETATION INDEX
+//=============================================================
+
+var validRVI = farmMonthly.filter(
+  ee.Filter.notNull(['RVI_mean'])
+);
+
+var rviChart = ui.Chart.feature.groups({
+  features: validRVI,
+  xProperty: 'Date',
+  yProperty: 'RVI_mean',
+  seriesProperty: 'farm_name'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Monthly Dual-Polarization RVI (2021-2025)',
+  hAxis: {title: 'Month', slantedText: true},
+  vAxis: {title: 'RVI'},
+  lineWidth: 2,
+  pointSize: 2
+});
+
+print(rviChart);
+
+
+//=============================================================
+// 13. EXPORT FARM MONTHLY RESULTS
+//=============================================================
+
+Export.table.toDrive({
+  collection: farmMonthly,
+  description: 'AGE418_Mlimba_Sentinel1_Farm_Monthly_2021_2025',
+  fileNamePrefix: 'AGE418_Mlimba_Sentinel1_Farm_Monthly_2021_2025',
+  fileFormat: 'CSV'
+});
+
+
+//=============================================================
+// 14. EXPORT MONTHLY SCENE COUNTS
+//=============================================================
+
+Export.table.toDrive({
+  collection: sceneCounts,
+  description: 'AGE418_Mlimba_Sentinel1_Scene_Counts_2021_2025',
+  fileNamePrefix: 'AGE418_Mlimba_Sentinel1_Scene_Counts_2021_2025',
+  fileFormat: 'CSV'
+});
+
+
+//=============================================================
+// 15. EXPORT VV/VH MEDIAN COMPOSITE
+//=============================================================
+
+Export.image.toDrive({
+  image: radarMedian,
+  description: 'AGE418_Mlimba_Sentinel1_Median_2021_2025',
+  fileNamePrefix: 'AGE418_Mlimba_Sentinel1_Median_2021_2025',
+  region: roi,
+  scale: 10,
+  maxPixels: 1e13
+});
+
+
+//=============================================================
+// 16. FINAL SUMMARY
+//=============================================================
+
+print('======================================');
+print('SENTINEL-1 ANALYSIS SCRIPT READY');
+print('Study area: Mlimba Six Farms');
+print('Period: 2021-2025');
+print('Orbit: ASCENDING');
+print('Selected relative orbit:', selectedOrbit);
+print('Monthly composites: 60');
+print('Expected farm-month rows: 360');
+print('======================================');

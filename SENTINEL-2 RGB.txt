@@ -1,0 +1,83 @@
+
+/************************************************************
+ AGE 418 PRACTICAL ASSIGNMENT 2
+ OPTIMIZED SENTINEL-2 RGB COMPOSITE
+ Study Area: Mlimba District Council
+ Year: 2025
+************************************************************/
+
+// STEP 1: Import farm boundaries
+var farms = ee.FeatureCollection(
+  'projects/age418-frank/assets/AGE418_Mlimba_Six_Farms'
+);
+
+// STEP 2: Load Sentinel-2 data for 2025 only
+var s2 = ee.ImageCollection(
+  'COPERNICUS/S2_SR_HARMONIZED'
+)
+.filterBounds(farms)
+.filterDate('2025-01-01', '2026-01-01')
+.filter(
+  ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 60)
+);
+
+print('Sentinel-2 images in 2025:', s2.size());
+
+// STEP 3: Cloud and shadow masking
+function maskS2(image) {
+
+  var scl = image.select('SCL');
+
+  var mask = scl.neq(0)
+    .and(scl.neq(1))
+    .and(scl.neq(3))
+    .and(scl.neq(8))
+    .and(scl.neq(9))
+    .and(scl.neq(10))
+    .and(scl.neq(11));
+
+  // Select RGB bands only
+  var rgb = image.select([
+    'B4', 'B3', 'B2'
+  ]).multiply(0.0001);
+
+  return rgb
+    .updateMask(mask)
+    .copyProperties(image, ['system:time_start']);
+}
+
+// STEP 4: Apply masking
+var s2_clean = s2.map(maskS2);
+
+// STEP 5: Create 2025 median composite
+var rgb2025 = s2_clean
+  .median()
+  .clipToCollection(farms);
+
+// STEP 6: Display map
+Map.centerObject(farms, 10);
+
+Map.addLayer(
+  rgb2025,
+  {
+    bands: ['B4', 'B3', 'B2'],
+    min: 0.02,
+    max: 0.30,
+    gamma: 1.2
+  },
+  'Sentinel-2 RGB 2025'
+);
+
+// STEP 7: Display farm boundaries
+Map.addLayer(
+  farms.style({
+    color: 'red',
+    fillColor: '00000000',
+    width: 2
+  }),
+  {},
+  'Six Farm Boundaries'
+);
+
+// STEP 8: Print farm count
+print('Total farms:', farms.size());

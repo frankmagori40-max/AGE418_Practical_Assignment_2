@@ -1,0 +1,116 @@
+
+/************************************************************
+ AGE 418 PRACTICAL ASSIGNMENT 2
+ MONTHLY CHIRPS RAINFALL EXTRACTION
+ Study Area: Mlimba District Council
+ Farms: Six selected farms
+ Period: October 2020 - December 2025
+************************************************************/
+
+// 1. LOAD THE SIX FARM POLYGONS
+var farms = ee.FeatureCollection(
+  'projects/age418-frank/assets/AGE418_Mlimba_Six_Farms'
+);
+
+Map.centerObject(farms, 10);
+
+Map.addLayer(
+  farms,
+  {color: 'red'},
+  'Six Selected Farms'
+);
+
+// 2. DEFINE A LOCAL RAINFALL ANALYSIS AREA
+// A 5 km buffer provides surrounding rainfall context.
+// CHIRPS pixels are much larger than individual farms.
+
+var rainArea = farms.geometry().buffer(5000);
+
+Map.addLayer(
+  rainArea,
+  {color: 'blue'},
+  'Rainfall Analysis Area'
+);
+
+// 3. LOAD CHIRPS DAILY RAINFALL DATA
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterDate('2020-10-01', '2026-01-01')
+  .select('precipitation');
+
+print('CHIRPS daily images:', chirps.size());
+
+// 4. CREATE MONTHLY RAINFALL DATA
+// October 2020 to December 2025 = 63 months.
+
+var monthNumbers = ee.List.sequence(0, 62);
+
+var monthlyRainfall = ee.FeatureCollection(
+  monthNumbers.map(function(n) {
+
+    var start = ee.Date('2020-10-01').advance(n, 'month');
+    var end = start.advance(1, 'month');
+
+    var monthlyCollection = chirps.filterDate(start, end);
+
+    // Sum daily rainfall to obtain monthly total in mm
+    var monthlyImage = monthlyCollection
+      .sum()
+      .rename('Rainfall_mm');
+
+    // Mean rainfall over the surrounding analysis area
+    var rainfallValue = monthlyImage.reduceRegion({
+      reducer: ee.Reducer.mean(),
+      geometry: rainArea,
+      scale: 5566,
+      maxPixels: 1e9
+    });
+
+    return ee.Feature(null, {
+      Date: start.format('YYYY-MM'),
+      Year: start.get('year'),
+      Month: start.get('month'),
+      Rainfall_mm: rainfallValue.get('Rainfall_mm'),
+      CHIRPS_Days: monthlyCollection.size()
+    });
+
+  })
+);
+
+// 5. DISPLAY THE MONTHLY RAINFALL TABLE
+print(
+  'Monthly CHIRPS Rainfall (2020-2025)',
+  monthlyRainfall
+);
+
+// 6. CREATE MONTHLY RAINFALL CHART
+var rainfallChart = ui.Chart.feature.byFeature(
+  monthlyRainfall,
+  'Date',
+  ['Rainfall_mm']
+)
+.setChartType('ColumnChart')
+.setOptions({
+  title: 'Monthly Rainfall in Mlimba (2020-2025)',
+  hAxis: {
+    title: 'Month',
+    slantedText: true,
+    slantedTextAngle: 60
+  },
+  vAxis: {
+    title: 'Monthly Rainfall (mm)',
+    minValue: 0
+  },
+  legend: {
+    position: 'none'
+  },
+  colors: ['1E88E5']
+});
+
+print(rainfallChart);
+
+// 7. EXPORT MONTHLY RAINFALL TABLE TO GOOGLE DRIVE
+Export.table.toDrive({
+  collection: monthlyRainfall,
+  description: 'AGE418_Mlimba_CHIRPS_Monthly_Rainfall_2020_2025',
+  fileFormat: 'CSV'
+});

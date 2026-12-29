@@ -1,0 +1,284 @@
+
+/************************************************************
+ AGE 418 PRACTICAL ASSIGNMENT 2
+ SEASONAL VEGETATION ANALYSIS
+ Mlimba District - Six Farms
+ Period: 2021-2025
+************************************************************/
+
+// 1. Load farm polygons
+var farms = ee.FeatureCollection(
+  'projects/age418-frank/assets/AGE418_Mlimba_Six_Farms'
+);
+
+Map.centerObject(farms, 11);
+Map.addLayer(farms, {color: 'red'}, 'Selected Farms');
+
+// 2. Load Sentinel-2
+var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterDate('2021-01-01', '2026-01-01')
+  .filterBounds(farms.geometry())
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 80));
+
+// 3. Cloud and shadow masking
+function maskS2(image) {
+  var scl = image.select('SCL');
+
+  var mask = scl.neq(0)
+    .and(scl.neq(1))
+    .and(scl.neq(3))
+    .and(scl.neq(8))
+    .and(scl.neq(9))
+    .and(scl.neq(10))
+    .and(scl.neq(11));
+
+  return image.updateMask(mask)
+    .select(['B2','B3','B4','B5','B8','B11'])
+    .multiply(0.0001)
+    .copyProperties(image, ['system:time_start']);
+}
+
+// 4. Prepare Sentinel-2 collection
+var cleanS2 = s2.map(maskS2);
+
+// 5. Define preliminary analysis periods
+var seasons = [
+  {name: 'Nov_Dec', startMonth: 11, endMonth: 12},
+  {name: 'Jan_May', startMonth: 1, endMonth: 5},
+  {name: 'Jun_Oct', startMonth: 6, endMonth: 10}
+];
+
+var years = ee.List.sequence(2021, 2025);
+
+// 6. Calculate seasonal vegetation indices
+var seasonalResults = ee.FeatureCollection(
+  years.map(function(year) {
+
+    return ee.FeatureCollection(
+      seasons.map(function(season) {
+
+        var start = ee.Date.fromYMD(
+          year, season.startMonth, 1
+        );
+
+        var end = ee.Date.fromYMD(
+          year,
+          season.endMonth,
+          1
+        ).advance(1, 'month');
+
+        var composite = cleanS2
+          .filterDate(start, end)
+          .median();
+
+        var ndvi = composite.normalizedDifference(
+          ['B8','B4']
+        ).rename('NDVI');
+
+        var evi = composite.expression(
+          '2.5 * ((NIR - RED) / (NIR + 6*RED - 7.5*BLUE + 1))',
+          {
+            NIR: composite.select('B8'),
+            RED: composite.select('B4'),
+            BLUE: composite.select('B2')
+          }
+        ).rename('EVI');
+
+        var ndmi = composite.normalizedDifference(
+          ['B8','B11']
+        ).rename('NDMI');
+
+        var indices = ndvi.addBands(evi).addBands(ndmi);
+
+        var stats = indices.reduceRegions({
+          collection: farms,
+          reducer: ee.Reducer.mean()
+            .combine({
+              reducer2: ee.Reducer.count(),
+              sharedInputs: true
+            }),
+          scale: 20,
+          tileScale: 4
+        });
+
+        return stats.map(function(feature) {
+          return feature.set({
+            'Year': year,
+            'Season': season.name,
+            'Start_Date': start.format('YYYY-MM-dd'),
+            'End_Date': end.advance(-1, 'day').format('YYYY-MM-dd'),
+            'Sentinel2_Images': cleanS2
+              .filterDate(start, end).size()
+          });
+        });
+
+      })
+    ).flatten();
+
+  })
+).flatten();
+
+// 7. Display seasonal results
+print('Seasonal Vegetation Results', seasonalResults);
+print('Total records', seasonalResults.size());
+
+// 9. Seasonal NDVI Chart
+
+var ndviChart = ui.Chart.feature.groups({
+  features: seasonalResults,
+  xProperty: 'Year',
+  yProperty: 'NDVI_mean',
+  seriesProperty: 'Season'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Seasonal NDVI Comparison - Mlimba Farms (2021-2025)',
+  hAxis: {title: 'Year', format: '####'},
+  vAxis: {title: 'Mean NDVI'},
+  lineWidth: 2,
+  pointSize: 5,
+  legend: {position: 'bottom'}
+});
+
+print('Seasonal NDVI Chart', ndviChart);
+
+
+// 10. Seasonal EVI Chart
+
+var eviChart = ui.Chart.feature.groups({
+  features: seasonalResults,
+  xProperty: 'Year',
+  yProperty: 'EVI_mean',
+  seriesProperty: 'Season'
+})
+.setChartType('LineChart')
+.setOptions({
+  title: 'Seasonal EVI Comparison - Mlimba Farms (2021-2025)',
+  hAxis: {title: 'Year', format: '####'},
+  vAxis: {title: 'Mean EVI'},
+  lineWidth: 2,
+  pointSize: 5,
+  legend: {position: 'bottom'}
+});
+
+print('Seasonal EVI Chart', eviChart);
+
+/************************************************************
+ AGE 418 - STEP 16
+ SEASONAL RAINFALL AND VEGETATION RELATIONSHIP
+************************************************************/
+
+// 1. Load CHIRPS rainfall
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterDate('2021-01-01', '2026-01-01')
+  .select('precipitation');
+
+// 2. Define rainfall analysis region
+var rainfallRegion = farms.geometry().buffer(6000);
+
+// 3. Define analysis periods
+var seasons16 = [
+  {name: 'Nov_Dec', start: 11, end: 12},
+  {name: 'Jan_May', start: 1, end: 5},
+  {name: 'Jun_Oct', start: 6, end: 10}
+];
+
+// 4. Calculate seasonal rainfall
+var rainfallSeasonal = ee.FeatureCollection(
+  years.map(function(year) {
+    return ee.FeatureCollection(
+      seasons16.map(function(season) {
+
+        var start = ee.Date.fromYMD(year, season.start, 1);
+        var end = ee.Date.fromYMD(year, season.end, 1)
+          .advance(1, 'month');
+
+        var totalRain = chirps
+          .filterDate(start, end)
+          .sum()
+          .rename('Rainfall_mm');
+
+        var rainValue = totalRain.reduceRegion({
+          reducer: ee.Reducer.mean(),
+          geometry: rainfallRegion,
+          scale: 5566,
+          maxPixels: 1e9,
+          bestEffort: true
+        }).get('Rainfall_mm');
+
+        return ee.Feature(null, {
+          Year: year,
+          Season: season.name,
+          Rainfall_mm: rainValue
+        });
+
+      })
+    );
+  })
+).flatten();
+
+print('Seasonal Rainfall Results', rainfallSeasonal);
+
+// 5. Attach rainfall to vegetation records
+var seasonalCombined = seasonalResults.map(function(feature) {
+
+  var matchingRain = rainfallSeasonal.filter(
+    ee.Filter.and(
+      ee.Filter.eq('Year', feature.get('Year')),
+      ee.Filter.eq('Season', feature.get('Season'))
+    )
+  );
+
+  var rain = ee.Feature(matchingRain.first())
+    .get('Rainfall_mm');
+
+  return feature.set('Rainfall_mm', rain);
+});
+
+print('Combined Rainfall and Vegetation', seasonalCombined);
+print('Combined record count', seasonalCombined.size());
+
+// 6. Seasonal rainfall chart
+var rainfallChart = ui.Chart.feature.groups({
+  features: rainfallSeasonal,
+  xProperty: 'Year',
+  yProperty: 'Rainfall_mm',
+  seriesProperty: 'Season'
+})
+.setChartType('ColumnChart')
+.setOptions({
+  title: 'Seasonal Rainfall in Mlimba (2021-2025)',
+  hAxis: {title: 'Year', format: '####'},
+  vAxis: {title: 'Rainfall (mm)'},
+  legend: {position: 'bottom'},
+  bar: {groupWidth: '70%'}
+});
+
+print('Seasonal Rainfall Chart', rainfallChart);
+
+// 7. Rainfall and NDVI relationship
+var relationshipChart = ui.Chart.feature.groups({
+  features: seasonalCombined,
+  xProperty: 'Rainfall_mm',
+  yProperty: 'NDVI_mean',
+  seriesProperty: 'Season'
+})
+.setChartType('ScatterChart')
+.setOptions({
+  title: 'Seasonal Rainfall vs NDVI',
+  hAxis: {title: 'Seasonal Rainfall (mm)'},
+  vAxis: {title: 'Mean NDVI'},
+  pointSize: 5,
+  legend: {position: 'bottom'}
+});
+
+print('Rainfall and NDVI Relationship', relationshipChart);
+
+// 8. Export combined seasonal results
+Export.table.toDrive({
+  collection: seasonalCombined,
+  description: 'AGE418_Mlimba_Seasonal_Rainfall_Vegetation_2021_2025',
+  fileFormat: 'CSV'
+});
+
+
